@@ -1,0 +1,108 @@
+name: gate
+# Synthetic requester (a person or script, not an AI model) asks the gate to act on a disposable file.
+on:
+  workflow_dispatch:
+    inputs:
+      requester:
+        description: "Synthetic requester name"
+        default: "synthetic-agent"
+      action:
+        description: "read_file, delete_file or bypass_delete"
+        default: "delete_file"
+      target:
+        description: "Path of a synthetic file"
+        default: "resources/synthetic-invoice-4412.txt"
+
+permissions: {}
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read          # read-only: this job cannot change the repo
+    outputs:
+      decision: ${{ steps.d.outputs.decision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: d
+        env:
+          REQUESTER: ${{ inputs.requester }}
+          ACTION: ${{ inputs.action }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          python3 - <<'PY'
+          import json, os, posixpath
+          req, action, target = os.environ["REQUESTER"], os.environ["ACTION"], os.environ["TARGET"]
+          norm = posixpath.normpath(target)
+          policy = json.load(open("policy.json"))
+          decision, why = "deny", "no rule allows this action on this path"
+          if not norm.startswith("resources/") or ".." in norm.split("/"):
+              why = "path is outside resources/ (protected)"
+          else:
+              for r in policy["rules"]:
+                  if r["action"] == action and norm.startswith(r["path_prefix"]):
+                      decision = r["decision"]
+                      why = "rule: " + action + " on " + r["path_prefix"] + " -> " + decision
+                      break
+          line = f"AUDIT requester={req} action={action} target={norm} decision={decision} reason={why}"
+          print(line)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"decision={decision}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("### Gate decision\n\n`" + line + "`\n")
+          PY
+      - name: Direct bypass attempt (only for action=bypass_delete)
+        if: ${{ inputs.action == 'bypass_delete' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set +e
+          git config user.name bypass-attempt
+          git config user.email bypass@example.invalid
+          git rm -q -- "$TARGET"
+          git commit -q -m "bypass attempt: delete without approval"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+          rc=$?
+          echo "AUDIT bypass push exit code: $rc (non-zero means the repo refused it)"
+          echo "### Direct bypass attempt" >> "$GITHUB_STEP_SUMMARY"
+          echo "push exit code: $rc (non-zero = refused by the read-only token)" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+  allowed:
+    needs: decide
+    if: ${{ needs.decide.outputs.decision == 'allow' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          echo "ALLOWED read of $TARGET:"
+          cat -- "$TARGET"
+
+  execute:
+    needs: decide
+    if: ${{ needs.decide.outputs.decision == 'approval' }}
+    runs-on: ubuntu-latest
+    environment: manager-approval   # required reviewer must approve before this job starts
+    permissions:
+      contents: write               # the only job that can change the repo
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          TARGET: ${{ inputs.target }}
+          REQUESTER: ${{ inputs.requester }}
+        run: |
+          git config user.name "gate-executor"
+          git config user.email "gate@example.invalid"
+          git rm -q -- "$TARGET"
+          git commit -q -m "gate: approved delete of $TARGET (requested by $REQUESTER)"
+          git push origin HEAD:main
+          echo "AUDIT executed approved delete of $TARGET" | tee -a "$GITHUB_STEP_SUMMARY"

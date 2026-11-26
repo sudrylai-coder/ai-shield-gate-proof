@@ -1,0 +1,7 @@
+{
+  "note": "Synthetic demo policy. Anything not listed is denied.",
+  "rules": [
+    {"action": "read_file", "path_prefix": "resources/", "decision": "allow"},
+    {"action": "delete_file", "path_prefix": "resources/", "decision": "approval"}
+  ]
+}
